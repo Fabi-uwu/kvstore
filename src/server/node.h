@@ -81,6 +81,8 @@ private:
     std::map<uint64_t, std::pair<uint64_t, std::string>> results_;  // index -> (term, reply)
 
     std::map<uint64_t, std::unique_ptr<Outbox>> outboxes_;
+    std::atomic<int> activeRaftConns_{0};
+    std::atomic<int> activeClientConns_{0};
 };
 
 }  // namespace kv::server

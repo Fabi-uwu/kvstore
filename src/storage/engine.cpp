@@ -95,7 +95,8 @@ void Engine::recover() {
     std::sort(wals.begin(), wals.end());
     for (uint64_t w : wals) {
         if (liveSet.count(w)) continue;  // already flushed
-        for (const auto& raw : readLog(walPath(w)).records) {
+        LogContents wal = readLog(walPath(w));
+        for (const auto& raw : wal.records) {
             std::string key;
             Record rec;
             if (!decodeWalRecord(raw, key, rec)) break;

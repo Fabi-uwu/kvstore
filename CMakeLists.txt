@@ -78,4 +78,7 @@ if(Python3_FOUND)
   add_test(NAME cluster_integration
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/cluster_test.py $<TARGET_FILE:kvnode>)
   set_tests_properties(cluster_integration PROPERTIES TIMEOUT 180)
+  add_test(NAME hostile_network
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/hostile_test.py $<TARGET_FILE:kvnode>)
+  set_tests_properties(hostile_network PROPERTIES TIMEOUT 120)
 endif()

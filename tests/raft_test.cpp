@@ -229,3 +229,97 @@ TEST(Raft, ChaosKeepsSafetyAndLosesNoAcknowledgedWrite) {
 }
 
 }  // namespace kv::raft
+
+// ---------------------------------------------------------------- hostile input
+
+namespace kv::raft {
+
+namespace {
+struct Follower {
+    MemoryStorage storage;
+    Raft raft;
+    Follower() : raft(Config{2, {1, 3}}, storage) {
+        storage.truncateAndAppend(1, {{1, 1, "a"}, {1, 2, "b"}});
+        Message hb;  // learn term 1 from leader 1
+        hb.type = MsgType::AppendEntries;
+        hb.from = 1;
+        hb.to = 2;
+        hb.term = 1;
+        hb.prevLogIndex = 2;
+        hb.prevLogTerm = 1;
+        raft.step(hb);
+        raft.takeOutbox();
+    }
+    Message append(uint64_t prevIndex, uint64_t prevTerm, std::vector<Entry> entries, uint64_t commit) {
+        Message m;
+        m.type = MsgType::AppendEntries;
+        m.from = 1;
+        m.to = 2;
+        m.term = 1;
+        m.prevLogIndex = prevIndex;
+        m.prevLogTerm = prevTerm;
+        m.entries = std::move(entries);
+        m.leaderCommit = commit;
+        return m;
+    }
+};
+}  // namespace
+
+TEST(RaftHostile, NonContiguousEntriesAreRejectedNotCrashing) {
+    Follower f;
+    f.raft.step(f.append(0, 0, {{1, 1000000, "x"}}, 0));  // index far past the log
+    EXPECT_EQ(f.raft.lastIndex(), 2u);
+    EXPECT_EQ(f.raft.rejectedMessages(), 1u);
+}
+
+TEST(RaftHostile, DuplicatedIndexesCannotInflateTheCommitIndex) {
+    Follower f;
+    // Every entry claims index 1, so a naive follower would compute lastNew = 50.
+    std::vector<Entry> dup(50, Entry{1, 1, "a"});
+    f.raft.step(f.append(0, 0, dup, 50));
+    EXPECT_LE(f.raft.commitIndex(), f.raft.lastIndex());
+    EXPECT_NO_THROW(f.raft.takeCommitted());
+}
+
+TEST(RaftHostile, CommitIndexNeverPassesTheEndOfTheLog) {
+    Follower f;
+    f.raft.step(f.append(2, 1, {}, 1000));  // honest shape, absurd leaderCommit
+    EXPECT_EQ(f.raft.commitIndex(), 2u);
+    EXPECT_EQ(f.raft.takeCommitted().size(), 2u);
+}
+
+TEST(RaftHostile, ForgedHugeTermAndForeignSendersAreIgnored) {
+    Follower f;
+    Message vote;
+    vote.type = MsgType::RequestVote;
+    vote.from = 3;
+    vote.to = 2;
+    vote.term = UINT64_MAX;  // would wrap the term on the next election
+    f.raft.step(vote);
+    EXPECT_EQ(f.raft.term(), 1u);
+
+    vote.term = 2;
+    vote.from = 99;  // not a member
+    f.raft.step(vote);
+    vote.from = 2;   // claims to be the receiver itself
+    f.raft.step(vote);
+    EXPECT_EQ(f.raft.term(), 1u);
+    EXPECT_EQ(f.raft.rejectedMessages(), 3u);
+}
+
+TEST(RaftHostile, LeaderIgnoresAcksForEntriesItNeverHad) {
+    test::Cluster c(3, 9);
+    uint64_t l = c.waitForLeader();
+    Message ack;
+    ack.type = MsgType::AppendEntriesResp;
+    ack.from = l == 1 ? 2 : 1;
+    ack.to = l;
+    ack.term = c.node(l).term();
+    ack.success = true;
+    ack.matchIndex = 1000;  // would let the leader "commit" entries nobody stores
+    c.node(l).step(ack);
+    EXPECT_LE(c.node(l).commitIndex(), c.node(l).lastIndex());
+    EXPECT_EQ(c.node(l).rejectedMessages(), 1u);
+}
+
+}  // namespace kv::raft

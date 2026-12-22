@@ -57,6 +57,7 @@ void Raft::becomeFollower(uint64_t term, uint64_t leader) {
 }
 
 void Raft::campaign() {
+    if (hs_.term >= kMaxTerm) return;  // unreachable in practice; never wrap the term
     role_ = Role::Candidate;
     leader_ = 0;
     ++hs_.term;
@@ -124,7 +125,34 @@ void Raft::sendAppend(uint64_t peer) {
     send(std::move(m));
 }
 
+bool Raft::wellFormed(const Message& m) const {
+    // Messages come off the network: anything a correct peer could never send is
+    // dropped before it can touch persistent state.
+    bool fromPeer = m.from != cfg_.id &&
+                    std::find(cfg_.peers.begin(), cfg_.peers.end(), m.from) != cfg_.peers.end();
+    if (!fromPeer || m.to != cfg_.id || m.term > kMaxTerm) return false;
+    if (m.type == MsgType::AppendEntries) {
+        if (m.prevLogTerm > m.term) return false;
+        uint64_t prevTerm = m.prevLogTerm;
+        for (size_t i = 0; i < m.entries.size(); ++i) {
+            const Entry& e = m.entries[i];
+            // Entries must be contiguous after prevLogIndex, with non-decreasing terms
+            // no newer than the sender's term.
+            if (e.index != m.prevLogIndex + 1 + i || e.term < prevTerm || e.term > m.term) return false;
+            prevTerm = e.term;
+        }
+    }
+    if (m.type == MsgType::AppendEntriesResp && m.success && m.matchIndex > lastIndex()) {
+        return false;  // a follower cannot have matched entries we never had
+    }
+    return true;
+}
+
 void Raft::step(const Message& m) {
+    if (!wellFormed(m)) {
+        ++rejected_;
+        return;
+    }
     if (m.term > hs_.term) {
         // Any newer term demotes us; only an AppendEntries tells us who leads.
         becomeFollower(m.term, m.type == MsgType::AppendEntries ? m.from : 0);
@@ -210,7 +238,7 @@ void Raft::handleAppendEntries(const Message& m) {
 
     uint64_t lastNew = m.prevLogIndex + m.entries.size();
     // max(): a delayed, shorter AppendEntries must never move the commit index back.
-    commit_ = std::max(commit_, std::min(m.leaderCommit, lastNew));
+    commit_ = std::max(commit_, std::min({m.leaderCommit, lastNew, lastIndex()}));
     resp.success = true;
     resp.matchIndex = lastNew;
     send(std::move(resp));

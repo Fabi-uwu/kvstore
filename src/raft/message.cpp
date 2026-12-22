@@ -5,7 +5,8 @@
 namespace kv::raft {
 namespace {
 
-constexpr uint32_t kMaxEntriesPerMessage = 100000;
+constexpr uint32_t kMaxEntriesPerMessage = 4096;
+constexpr size_t kMinEncodedEntry = 8 + 8 + 4;  // term, index, empty data
 
 void putEntry(std::string& out, const Entry& e) {
     putU64(out, e.term);
@@ -58,7 +59,11 @@ std::optional<Message> decodeMessage(const std::string& data) {
     bool ok = d.u8(type) && d.u64(m.from) && d.u64(m.to) && d.u64(m.term) && d.u64(m.lastLogIndex) &&
               d.u64(m.lastLogTerm) && d.u8(success) && d.u64(m.prevLogIndex) && d.u64(m.prevLogTerm) &&
               d.u64(m.leaderCommit) && d.u64(m.matchIndex) && d.u64(m.conflictIndex) && d.u32(n);
-    if (!ok || type < 1 || type > 4 || success > 1 || n > kMaxEntriesPerMessage) return std::nullopt;
+    // Bound n by the bytes actually present, so a tiny frame cannot request a huge allocation.
+    if (!ok || type < 1 || type > 4 || success > 1 || n > kMaxEntriesPerMessage ||
+        n > d.remaining() / kMinEncodedEntry) {
+        return std::nullopt;
+    }
     m.type = static_cast<MsgType>(type);
     m.success = success == 1;
     m.entries.resize(n);

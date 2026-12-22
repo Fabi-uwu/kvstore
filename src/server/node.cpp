@@ -1,6 +1,8 @@
 #include "server/node.h"
 
+#include <atomic>
 #include <chrono>
+#include <system_error>
 #include <cstdio>
 #include <optional>
 #include <random>
@@ -14,6 +16,18 @@ constexpr size_t kMaxQueuedFrames = 10000;
 constexpr int kConnectTimeoutMs = 200;
 constexpr auto kReconnectBackoff = std::chrono::milliseconds(50);
 constexpr size_t kMaxClientLine = 2 * kMaxValueBytes;
+constexpr int kMaxRaftConns = 64;
+constexpr int kMaxClientConns = 256;
+constexpr int kRaftIdleTimeoutS = 10;     // peers send heartbeats every few ticks
+constexpr int kClientIdleTimeoutS = 120;
+constexpr uint64_t kMaxUncommitted = 10000;  // backpressure: bound the unreplicated log tail
+constexpr auto kAcceptBackoff = std::chrono::milliseconds(10);
+
+// Releases a connection slot when the serving thread ends, however it ends.
+struct SlotGuard {
+    std::atomic<int>& active;
+    ~SlotGuard() { active.fetch_sub(1); }
+};
 
 const char* roleName(raft::Role r) {
     switch (r) {
@@ -141,25 +155,46 @@ void Node::senderLoop(uint64_t peer) {
 }
 
 void Node::acceptLoop(net::Socket listener, bool clients) {
+    std::atomic<int>& active = clients ? activeClientConns_ : activeRaftConns_;
+    const int cap = clients ? kMaxClientConns : kMaxRaftConns;
     while (true) {
         net::Socket conn = net::acceptConn(listener);
-        if (!conn.valid()) continue;
-        if (clients) {
-            std::thread([this, c = std::move(conn)]() mutable { serveClientConn(std::move(c)); }).detach();
-        } else {
-            std::thread([this, c = std::move(conn)]() mutable { serveRaftConn(std::move(c)); }).detach();
+        if (!conn.valid()) {
+            std::this_thread::sleep_for(kAcceptBackoff);  // e.g. out of file descriptors: don't spin
+            continue;
+        }
+        if (active.fetch_add(1) >= cap) {
+            active.fetch_sub(1);
+            continue;  // over the limit: closing `conn` refuses the connection
+        }
+        net::setRecvTimeout(conn, clients ? kClientIdleTimeoutS : kRaftIdleTimeoutS);
+        try {
+            std::thread([this, clients, &active, c = std::move(conn)]() mutable {
+                SlotGuard slot{active};
+                // A bad connection must never take the node down with it.
+                try {
+                    clients ? serveClientConn(std::move(c)) : serveRaftConn(std::move(c));
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "node %llu: dropped connection: %s\n",
+                                 static_cast<unsigned long long>(cfg_.id), e.what());
+                }
+            }).detach();
+        } catch (const std::system_error&) {
+            active.fetch_sub(1);  // could not start a thread: refuse this connection
         }
     }
 }
 
 void Node::serveRaftConn(net::Socket conn) {
     std::string frame;
+    uint64_t peer = 0;  // the first message pins which member this connection speaks for
     while (net::recvFrame(conn, frame)) {
         auto m = raft::decodeMessage(frame);
         if (!m) return;  // malformed peer data: drop the connection
-        if (m->to != cfg_.id || !member(m->from)) continue;
+        if (peer == 0) peer = m->from;
+        if (m->from != peer) return;  // one connection cannot impersonate several members
         std::lock_guard<std::mutex> lock(mu_);
-        raft_->step(*m);
+        raft_->step(*m);  // the core rejects non-members and malformed messages
         dispatchLocked();
     }
 }
@@ -185,6 +220,7 @@ std::string Node::execute(const Command& cmd) {
         return s.str();
     }
 
+    if (raft_->lastIndex() - raft_->commitIndex() > kMaxUncommitted) return "ERR busy, retry";
     auto proposed = raft_->propose(encodeCommand(cmd));
     if (!proposed) {
         const Member* leader = member(raft_->leaderId());

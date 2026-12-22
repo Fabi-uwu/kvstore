@@ -9,6 +9,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <sys/time.h>
+
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
@@ -134,8 +137,23 @@ bool recvFrame(const Socket& s, std::string& payload) {
     if (!recvExact(s, header, 4)) return false;
     uint32_t len = decodeU32(header);
     if (len > kMaxFrameBytes) return false;  // refuse absurd sizes from a bad peer
-    payload.resize(len);
-    return recvExact(s, payload.data(), len);
+    // Grow as bytes actually arrive: a 4-byte header alone must not make us
+    // allocate the whole frame.
+    constexpr size_t kChunk = 64 * 1024;
+    payload.clear();
+    while (payload.size() < len) {
+        size_t n = std::min<size_t>(kChunk, len - payload.size());
+        size_t old = payload.size();
+        payload.resize(old + n);
+        if (!recvExact(s, payload.data() + old, n)) return false;
+    }
+    return true;
+}
+
+void setRecvTimeout(const Socket& s, int seconds) {
+    timeval tv{};
+    tv.tv_sec = seconds;
+    setsockopt(s.fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 }
 
 bool LineReader::readLine(std::string& line) {

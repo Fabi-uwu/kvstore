@@ -24,7 +24,8 @@ FileStorage::FileStorage(const std::string& dir, bool sync)
         Decoder d(data);
         if (!d.u64(hs_.term) || !d.u64(hs_.votedFor)) throw std::runtime_error("corrupt " + metaPath_);
     }
-    for (const auto& raw : readLog(logPath_).records) {
+    LogContents existing = readLog(logPath_);
+    for (const auto& raw : existing.records) {
         auto e = decodeEntry(raw);
         if (!e || e->index != log_.size() + 1) throw std::runtime_error("corrupt " + logPath_);
         log_.push_back(std::move(*e));

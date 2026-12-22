@@ -42,8 +42,11 @@ Socket acceptConn(const Socket& listener);
 std::optional<Socket> connectTo(const std::string& host, uint16_t port, int timeoutMs);
 
 bool sendAll(const Socket& s, std::string_view data);
+// Reads that wait longer than this fail, so idle or stalled peers release their thread.
+void setRecvTimeout(const Socket& s, int seconds);
 
-constexpr uint32_t kMaxFrameBytes = 64 * 1024 * 1024;
+// Largest honest frame: 256 entries x (64 KiB value + 1 KiB key) is about 17 MiB.
+constexpr uint32_t kMaxFrameBytes = 20 * 1024 * 1024;
 bool sendFrame(const Socket& s, std::string_view payload);
 bool recvFrame(const Socket& s, std::string& payload);
 

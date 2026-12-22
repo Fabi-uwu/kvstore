@@ -31,7 +31,7 @@ Measured on an Apple M4 laptop (10 cores, local SSD); reproduce with the command
 | Storage engine, 1M random reads after compaction | **321,000 reads/s**, p99 4.4 µs |
 | Storage engine, reads of missing keys (bloom filter short-circuit) | **3.2M reads/s**, p99 0.4 µs |
 | Storage engine, fsync on every write | 30,000 writes/s, p99 57 µs |
-| 3-node Raft cluster, 8 clients, fsync on, replicated writes | **6,100 writes/s**, p50 1.2 ms, p99 3.1 ms |
+| 3-node Raft cluster, 8 clients, fsync on, replicated writes | **9,200 writes/s**, p50 0.8 ms, p99 2.0 ms |
 
 On macOS `fsync` does not force the drive's own cache (that needs
 `F_FULLFSYNC`), so the fsync numbers are optimistic compared with Linux.
@@ -100,6 +100,8 @@ linearizable**: a deposed leader can never serve a stale read. Followers answer
 | `raft_test` | Single leader per term; replication order; leader crash; **minority partition cannot commit and is overwritten after healing**; durable storage |
 | `raft_test` chaos | **100 seeds** × 200 steps of 15% message loss, reordering, random partitions, crashes and restarts. Election safety and state-machine safety are checked on every message; no acknowledged write may be lost |
 | `cluster_test.py` | 3 real `kvnode` processes: **SIGKILL the leader**, keep writing, restart it, let it catch up, kill another node, verify all acknowledged writes |
+| `raft_test` hostile input | Forged AppendEntries (non-contiguous or duplicated indexes, absurd `leaderCommit`), terms near overflow, non-member and self-impersonating senders, acks for entries that never existed |
+| `hostile_test.py` | Attacks a live cluster over TCP: forged frames, 20 MiB headers followed by silence, hundreds of idle connections. Every node must stay up and keep serving |
 
 CI (GitHub Actions) runs everything in three builds: Release, **AddressSanitizer +
 UndefinedBehaviorSanitizer**, and **ThreadSanitizer**.
@@ -131,6 +133,31 @@ CLUSTER=1=127.0.0.1:7001:8001,2=127.0.0.1:7002:8002,3=127.0.0.1:7003:8003
 for i in 1 2 3; do ./build/kvnode --id $i --cluster $CLUSTER --data data/n$i & done
 printf 'PUT city San Jose\nGET city\nSTATUS\n' | nc 127.0.0.1 8001
 ```
+
+## Security
+
+The cluster protocol has **no authentication or encryption**, like an etcd or
+Redis deployment without TLS, so run it only on a trusted network. Within that
+model, the code assumes any byte off the wire may be hostile:
+
+- **Raft input validation in the core:** senders must be cluster members (and not
+  the receiver itself), entries must be contiguous with sane terms, the commit
+  index is clamped to the local log, acks cannot confirm entries the leader
+  never had, and terms above 2^62 are rejected so `++term` can never wrap.
+  A security review found that a single forged `AppendEntries` could crash a
+  node; `hostile_test.py` reproduces it against the old code.
+- **Bounded resources:** frames are capped at 20 MiB and buffered as bytes
+  actually arrive; entry counts are bounded by the bytes present; idle
+  connections time out (10 s for peers, 120 s for clients); connections are
+  capped per port; the server backs off when it runs out of file descriptors;
+  writes are refused (`ERR busy`) once 10,000 entries are waiting to commit.
+- **Failure isolation:** an exception while serving one connection drops that
+  connection, never the process.
+- **Memory safety:** ASan, UBSan and TSan builds of the full suite in CI;
+  `cppcheck` reports no findings.
+
+Next step: mutual TLS between peers, or at least an HMAC handshake with a
+shared cluster secret, so a host on the network cannot pose as a member.
 
 ## Limitations and next steps
 

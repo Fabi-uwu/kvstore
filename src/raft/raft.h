@@ -22,6 +22,10 @@ namespace kv::raft {
 
 enum class Role { Follower, Candidate, Leader };
 
+// Terms above this are treated as forged: honest clusters never get near it,
+// and it keeps ++term far from overflowing.
+constexpr uint64_t kMaxTerm = uint64_t{1} << 62;
+
 struct Config {
     uint64_t id = 0;
     std::vector<uint64_t> peers;  // other members, excluding `id`
@@ -51,8 +55,10 @@ public:
     uint64_t commitIndex() const { return commit_; }
     uint64_t lastIndex() const { return storage_.entries().size(); }
     const std::vector<Entry>& log() const { return storage_.entries(); }
+    uint64_t rejectedMessages() const { return rejected_; }
 
 private:
+    bool wellFormed(const Message& m) const;
     uint64_t termAt(uint64_t index) const;
     bool isMajority(size_t votes) const { return votes * 2 > cfg_.peers.size() + 1; }
     void resetElectionTimer();
@@ -88,6 +94,7 @@ private:
     std::map<uint64_t, uint64_t> matchIndex_;
 
     std::vector<Message> outbox_;
+    uint64_t rejected_ = 0;
 };
 
 }  // namespace kv::raft
